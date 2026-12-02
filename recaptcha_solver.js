@@ -857,7 +857,7 @@ async function solveV3Single(siteUrl, siteKey, action, isEnterprise, timeout, pr
                 await pg.goto(siteUrl, { waitUntil: 'domcontentloaded', timeout: 20000 });
                 const hasG = await pg.waitForFunction(
                     "() => typeof grecaptcha !== 'undefined' && typeof grecaptcha.execute === 'function'",
-                    { timeout: 8000 }
+                    { timeout: 15000 }
                 ).then(() => true).catch(() => false);
                 if (hasG) {
                     await pg.mouse.move(400, 300); await sleep(400);
