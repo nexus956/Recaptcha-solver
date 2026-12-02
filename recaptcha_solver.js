@@ -367,7 +367,7 @@ function parseProxy(proxyStr) {
 
 const CTX_OPTS = {
     viewport: { width: 1280, height: 800 },
-    userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+    userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36',
     locale: 'en-US',
     ...(DEFAULT_PROXY ? { proxy: parseProxy(DEFAULT_PROXY) } : {}),
 };
@@ -375,6 +375,7 @@ const CTX_OPTS = {
 async function launchBrowser() {
     const b = await chromium.launch({
         headless: process.env.HEADLESS !== 'false',
+        channel: 'chromium', // new headless build — old headless shell scores low on v3 gates
         args: [
             '--no-sandbox',
             '--disable-dev-shm-usage',
@@ -807,7 +808,19 @@ async function solveV2Single(siteUrl, siteKey, invisible, isEnterprise, timeout,
     }
 }
 
-async function solveV3(siteUrl, siteKey, action, isEnterprise, timeout, proxy) {
+// Warm v3 mode (opt-in via ?warm=1): real-page navigation + stealth masks +
+// multi-mint on a warmed page. Cold first tokens score low; later mints on the
+// same live page pass strict score gates (proven against 2captcha's login gate).
+const V3_WARM_MINTS = parseInt(process.env.V3_WARM_MINTS || '3', 10);
+const V3_STEALTH_JS = `
+Object.defineProperty(navigator,'webdriver',{get:()=>undefined});
+Object.defineProperty(navigator,'languages',{get:()=>['en-US','en']});
+Object.defineProperty(navigator,'plugins',{get:()=>[{name:'Chrome PDF Plugin'},{name:'Chrome PDF Viewer'}]});
+window.chrome = window.chrome || {};
+window.chrome.runtime = window.chrome.runtime || {connect:()=>{}, sendMessage:()=>{}};
+`;
+
+async function solveV3(siteUrl, siteKey, action, isEnterprise, timeout, proxy, warm) {
     const t0 = Date.now();
     const dl = t0 + timeout * 1000;
     let attempt = 0;
@@ -816,7 +829,7 @@ async function solveV3(siteUrl, siteKey, action, isEnterprise, timeout, proxy) {
     while (Date.now() < dl - 3000) {
         attempt++;
         const remainingSec = Math.max(4, (dl - Date.now()) / 1000);
-        const res = await solveV3Single(siteUrl, siteKey, action, isEnterprise, remainingSec, proxy);
+        const res = await solveV3Single(siteUrl, siteKey, action, isEnterprise, remainingSec, proxy, warm);
         if (res.success) {
             return { ...res, time: elapsed(t0) };
         }
@@ -831,13 +844,42 @@ async function solveV3(siteUrl, siteKey, action, isEnterprise, timeout, proxy) {
     return { success: false, err: lastErr };
 }
 
-async function solveV3Single(siteUrl, siteKey, action, isEnterprise, timeout, proxy) {
+async function solveV3Single(siteUrl, siteKey, action, isEnterprise, timeout, proxy, warm) {
     const t0  = Date.now();
     const handle = await grabCtx(proxy);
     const pg  = await handle.ctx.newPage();
     let jammed = false;
 
     try {
+        if (warm) {
+            try {
+                await pg.addInitScript(V3_STEALTH_JS);
+                await pg.goto(siteUrl, { waitUntil: 'domcontentloaded', timeout: 20000 });
+                const hasG = await pg.waitForFunction(
+                    "() => typeof grecaptcha !== 'undefined' && typeof grecaptcha.execute === 'function'",
+                    { timeout: 8000 }
+                ).then(() => true).catch(() => false);
+                if (hasG) {
+                    await pg.mouse.move(400, 300); await sleep(400);
+                    await pg.mouse.move(700, 420, { steps: 12 }); await sleep(600);
+                    await pg.mouse.move(250, 500, { steps: 9 });  await sleep(400);
+                    let token = '';
+                    for (let i = 0; i < V3_WARM_MINTS; i++) {
+                        token = await pg.evaluate(([key, act, ent]) => new Promise((res, rej) => {
+                            const api = ent && grecaptcha.enterprise ? grecaptcha.enterprise : grecaptcha;
+                            api.ready(() => api.execute(key, { action: act }).then(res).catch(rej));
+                        }), [siteKey, action || 'homepage', isEnterprise]);
+                        if (i < V3_WARM_MINTS - 1) {
+                            await pg.mouse.move(480 + i * 35, 380 + i * 15, { steps: 10 });
+                            await sleep(400);
+                        }
+                    }
+                    if (token && token.length > 20)
+                        return { success: true, token, time: elapsed(t0), mode: 'warm' };
+                }
+            } catch (_) { /* fall through to synthetic harness */ }
+        }
+
         const html = buildV3Page(siteKey, action || 'homepage', isEnterprise);
 
         const origin = new URL(siteUrl).origin;
@@ -1132,7 +1174,7 @@ const app = express();
 app.get('/', (req, res) => res.send(HTML_UI));
 
 app.get('/solve', async (req, res) => {
-    const { url, sitekey, type = 'v2', action, timeout, proxy } = req.query;
+    const { url, sitekey, type = 'v2', action, timeout, proxy, warm } = req.query;
     if (!url)     return res.status(400).json({ success: false, err: 'missing url' });
     if (!sitekey) return res.status(400).json({ success: false, err: 'missing sitekey' });
 
@@ -1151,9 +1193,9 @@ app.get('/solve', async (req, res) => {
             case 'v2-enterprise':
                 result = await solveV2(url, sitekey, false, true,  to, proxy); break;
             case 'v3':
-                result = await solveV3(url, sitekey, action, false, to, proxy); break;
+                result = await solveV3(url, sitekey, action, false, to, proxy, warm === '1' || warm === 'true'); break;
             case 'v3-enterprise':
-                result = await solveV3(url, sitekey, action, true,  to, proxy); break;
+                result = await solveV3(url, sitekey, action, true,  to, proxy, warm === '1' || warm === 'true'); break;
             default:
                 return res.status(400).json({ success: false, err: `unknown type: ${type}` });
         }
